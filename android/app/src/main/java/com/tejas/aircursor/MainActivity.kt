@@ -7,6 +7,8 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.View
 import android.view.accessibility.AccessibilityManager
@@ -16,11 +18,12 @@ import androidx.core.app.ActivityCompat
 
 class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         statusText = TextView(this).apply {
-            text = "Initializing Air Cursor..."
+            text = "Air Cursor v2.1 - initializing..."
             textSize = 20f
             textAlignment = View.TEXT_ALIGNMENT_CENTER
             setPadding(20, 200, 20, 20)
@@ -73,6 +76,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        checkAndInit()
+        val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+        if (granted) {
+            // Re-run OUTSIDE the callback stack so a synchronous system
+            // callback can never recurse into a StackOverflowError.
+            mainHandler.post { checkAndInit() }
+        } else {
+            // DENIED = STOP. Never re-request from inside the callback.
+            statusText.text = "Permission denied. HyperOS may be blocking the dialog - open App info > Permissions and allow Camera manually, then reopen."
+        }
     }
 }
