@@ -6,33 +6,60 @@
     <title>Air Cursor</title>
     <style>
         body { background-color: transparent; margin: 0; padding: 0; overflow: hidden; font-family: monospace; }
+        #canvas { position: fixed; top: 0; left: 0; z-index: 50; pointer-events: none; }
         #video { position: fixed; bottom: 10px; right: 10px; width: 80px; height: 60px; border: 1px solid #00ff00; transform: scaleX(-1); z-index: 100; border-radius: 5px; opacity: 0.5; }
+        #video.big { width: 45vw; height: auto; border: 2px solid #00ff00; opacity: 0.85; }
         #status { color: #00ff00; position: fixed; top: 10px; left: 10px; font-size: 16px; z-index: 100; background: rgba(0,0,0,0.5); padding: 5px; }
         #debug { color: #ff5555; position: fixed; top: 40px; left: 10px; font-size: 12px; z-index: 100; background: rgba(0,0,0,0.7); padding: 5px; width: 80%; max-height: 100px; overflow: hidden; }
+        #flash { position: fixed; top: 30%; width: 100%; text-align: center; font-size: 26px; color: #00ff88; z-index: 120; opacity: 0; transition: opacity 0.4s; pointer-events: none; text-shadow: 0 0 8px rgba(0,255,136,0.6); }
     </style>
 </head>
 <body>
+    <canvas id="canvas"></canvas>
     <div id="debug">Debug: Initializing...</div>
-    <div id="status">Initializing...</div>
+    <div id="status">Loading hand tracking... 0s</div>
+    <div id="flash"></div>
     <video id="video" autoplay playsinline muted></video>
 
     <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
 
     <script>
         window.onload = function() {
             const video = document.getElementById('video');
+            const canvas = document.getElementById('canvas');
+            const ctx = canvas.getContext('2d');
             const statusDiv = document.getElementById('status');
             const debugDiv = document.getElementById('debug');
-            let handsInstance = null;
-            let cameraInstance = null;
+            const flashDiv = document.getElementById('flash');
+
+            // ================= TUNABLES =================
+            const DZ_MIN = 0.05, DZ_MAX = 0.95;          // camera dead zone (was 0.1-0.9)
+            const OE_MIN_CUTOFF = 0.8;                    // One Euro: smoothing at rest
+            const OE_BETA = 0.6;                          // One Euro: speed responsiveness
+            const OE_D_CUTOFF = 1.0;                      // One Euro: derivative smoothing
+            const ROCK_HOLD_FRAMES = 5;                   // rock sign must hold ~5 frames
+            const ROCK_COOLDOWN_MS = 2000;                // ignore re-toggle for 2s
+            const EXTEND_COS = -0.85;                     // finger straight if angle > ~148 deg
+            const SANDBOX_TARGETS = 3;                    // pinch targets before going live
+            const APP_VERSION = 'v3.0';
+
+            // ================= STATE =================
+            let mode = 'loading';        // loading | sandbox | live
+            let skeletonOn = true;
+            let smoothX = window.innerWidth / 2;
+            let smoothY = window.innerHeight / 2;
             let isPinching = false;
             let isBackCooldown = false;
             let lastSwipeX = 0;
-
-            let smoothX = window.innerWidth / 2;
-            let smoothY = window.innerHeight / 2;
-            const smoothingFactor = 0.25;
+            let rockFrames = 0, rockCooldownUntil = 0;
+            let camAspect = 4 / 3;
+            let target = null, targetsHit = 0, targetPinchUsed = false;
+            let startedAt = performance.now();
+            let frameCount = 0, fpsTime = performance.now(), fps = 0;
+            const startedAtMs = Date.now();
+            const APP_START = Date.now();
 
             const hasBridge = typeof window.AndroidCursor !== 'undefined';
             const AndroidCursor = window.AndroidCursor || {
@@ -43,104 +70,275 @@
                 swipeRight: () => { console.log("Action: SWIPE RIGHT"); }
             };
 
+            // ================= ONE EURO FILTER =================
+            class LowPass {
+                constructor() { this.y = null; }
+                filter(x, alpha) {
+                    if (this.y === null) { this.y = x; return x; }
+                    this.y = alpha * x + (1 - alpha) * this.y;
+                    return this.y;
+                }
+            }
+            class OneEuro {
+                constructor(minCutoff, beta, dCutoff) {
+                    this.minCutoff = minCutoff; this.beta = beta; this.dCutoff = dCutoff;
+                    this.xF = new LowPass(); this.dxF = new LowPass(); this.prevT = null;
+                }
+                alpha(cutoff, dt) {
+                    const tau = 1 / (2 * Math.PI * cutoff);
+                    return 1 / (1 + tau / dt);
+                }
+                filter(x, t) {
+                    const dt = this.prevT === null ? 0.033 : Math.max(0.001, t - this.prevT);
+                    this.prevT = t;
+                    const dx = this.xF.y === null ? 0 : (x - this.xF.y) / dt;
+                    const edx = this.dxF.filter(dx, this.alpha(this.dCutoff, dt));
+                    const cutoff = this.minCutoff + this.beta * Math.abs(edx);
+                    return this.xF.filter(x, this.alpha(cutoff, dt));
+                }
+            }
+            const oeX = new OneEuro(OE_MIN_CUTOFF, OE_BETA, OE_D_CUTOFF);
+            const oeY = new OneEuro(OE_MIN_CUTOFF, OE_BETA, OE_D_CUTOFF);
+
+            // ================= HELPERS =================
             function log(msg) {
-                debugDiv.innerText = "Debug: " + msg;
+                const secs = Math.round((Date.now() - APP_START) / 1000);
+                debugDiv.innerText = "Debug [" + secs + "s]: " + msg;
                 console.log(msg);
             }
+            function flash(text) {
+                flashDiv.innerText = text;
+                flashDiv.style.opacity = 1;
+                setTimeout(() => { flashDiv.style.opacity = 0; }, 900);
+            }
+            function clamp01(v) { return Math.max(0, Math.min(1, v)); }
+            function resizeCanvas() {
+                canvas.width = window.innerWidth;
+                canvas.height = window.innerHeight;
+            }
+            resizeCanvas();
+            window.addEventListener('resize', resizeCanvas);
 
-            function mapAxis(val) {
-                const min = 0.1;
-                const max = 0.9;
-                let mapped = (val - min) / (max - min);
-                return Math.max(0, Math.min(1, mapped));
+            // Loading elapsed timer in the status HUD
+            setInterval(() => {
+                if (mode === 'loading') {
+                    const s = Math.round((Date.now() - startedAtMs) / 1000);
+                    statusDiv.innerText = "Loading hand tracking... " + s + "s";
+                }
+            }, 1000);
+
+            // FPS counter
+            setInterval(() => {
+                const now = performance.now();
+                fps = Math.round(frameCount / ((now - fpsTime) / 1000));
+                frameCount = 0; fpsTime = now;
+            }, 1000);
+
+            video.addEventListener('loadedmetadata', () => {
+                if (video.videoWidth && video.videoHeight) {
+                    camAspect = video.videoWidth / video.videoHeight;
+                    log("Camera aspect: " + camAspect.toFixed(2));
+                }
+            });
+
+            // ================= MAPPING =================
+            // Camera normalized coords -> screen px.
+            // 1) mirror x for selfie cam  2) dead-zone remap  3) aspect-corrected
+            //    "cover" scaling (preserves circles/angles)  4) clamp to screen.
+            function mapPoint(u, v) {
+                const screenAspect = window.innerWidth / window.innerHeight;
+                let nx = clamp01((1 - u - DZ_MIN) / (DZ_MAX - DZ_MIN));
+                let ny = clamp01((v - DZ_MIN) / (DZ_MAX - DZ_MIN));
+                const s = Math.max(screenAspect / camAspect, 1);
+                const xm = nx * camAspect, ym = ny;
+                let X = (xm - camAspect / 2) * s + screenAspect / 2;
+                let Y = (ym - 0.5) * s + 0.5;
+                return { x: clamp01(X / screenAspect) * window.innerWidth,
+                         y: clamp01(Y) * window.innerHeight };
             }
 
-            function detectPose(hand) {
-                // Palm size = wrist to middle-finger base. Makes pinch threshold
-                // independent of how far your hand is from the camera.
-                const palmSize = Math.hypot(hand[0].x - hand[9].x, hand[0].y - hand[9].y) || 0.001;
-                const indexExt = hand[8].y < hand[6].y;
-                const middleExt = hand[12].y < hand[10].y;
-                const ringExt = hand[16].y < hand[14].y;
-                const pinkyExt = hand[20].y < hand[18].y;
-
-                const pinchDist = Math.hypot(hand[4].x - hand[8].x, hand[4].y - hand[8].y) / palmSize;
+            // ================= GESTURES =================
+            // Rotation-proof finger extension: angle at PIP joint between
+            // MCP->PIP and PIP->TIP vectors. Straight finger ~180 deg.
+            function fingerExtended(lm, mcp, pip, tip) {
+                const ax = lm[mcp].x - lm[pip].x, ay = lm[mcp].y - lm[pip].y;
+                const bx = lm[tip].x - lm[pip].x, by = lm[tip].y - lm[pip].y;
+                const la = Math.hypot(ax, ay) || 0.001;
+                const lb = Math.hypot(bx, by) || 0.001;
+                const cos = (ax * bx + ay * by) / (la * lb);
+                return cos < EXTEND_COS;
+            }
+            function detectPose(lm) {
+                const palmSize = Math.hypot(lm[0].x - lm[9].x, lm[0].y - lm[9].y) || 0.001;
+                const pinchDist = Math.hypot(lm[4].x - lm[8].x, lm[4].y - lm[8].y) / palmSize;
                 const isPinch = pinchDist < 0.35;
-
+                const indexExt = fingerExtended(lm, 5, 6, 8);
+                const middleExt = fingerExtended(lm, 9, 10, 12);
+                const ringExt = fingerExtended(lm, 13, 14, 16);
+                const pinkyExt = fingerExtended(lm, 17, 18, 20);
                 let gesture = "UNKNOWN";
                 if (isPinch) gesture = "PINCH";
                 else if (indexExt && middleExt && ringExt && pinkyExt) gesture = "OPEN PALM";
                 else if (!indexExt && !middleExt && !ringExt && !pinkyExt) gesture = "FIST";
                 else if (indexExt && middleExt && !ringExt && !pinkyExt) gesture = "PEACE (BACK)";
+                else if (indexExt && pinkyExt && !middleExt && !ringExt) gesture = "ROCK (SKELETON)";
                 else if (indexExt && !middleExt && !ringExt && !pinkyExt) gesture = "POINTING";
-
                 return { gesture, isPinch };
             }
-
-            async function onResults(results) {
-                if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
-                    const hand = results.multiHandLandmarks[0];
-                    const { gesture, isPinch } = detectPose(hand);
-                    statusDiv.innerText = gesture + (hasBridge ? "" : " | NO BRIDGE");
-
-                    const indexTip = hand[8];
-
-                    let rawX = mapAxis(1 - indexTip.x);
-                    let rawY = mapAxis(indexTip.y);
-
-                    const targetX = rawX * window.innerWidth;
-                    const targetY = rawY * window.innerHeight;
-
-                    smoothX += (targetX - smoothX) * smoothingFactor;
-                    smoothY += (targetY - smoothY) * smoothingFactor;
-
-                    if (gesture !== "FIST") {
-                        AndroidCursor.moveCursor(smoothX, smoothY);
-                    }
-
-                    if (gesture === "FIST") {
-                        if (lastSwipeX === 0) {
-                            lastSwipeX = hand[0].x;
-                        } else {
-                            const diff = hand[0].x - lastSwipeX;
-                            if (diff < -0.15) {
-                                log("Swipe Left");
-                                AndroidCursor.swipeLeft();
-                                lastSwipeX = 0;
-                            } else if (diff > 0.15) {
-                                log("Swipe Right");
-                                AndroidCursor.swipeRight();
-                                lastSwipeX = 0;
-                            }
-                        }
-                    } else {
-                        lastSwipeX = 0;
-                    }
-
-                    if (gesture === "PEACE (BACK)" && !isBackCooldown) {
-                        isBackCooldown = true;
-                        log("Back action (system BACK)");
-                        AndroidCursor.triggerBack();
-                        setTimeout(() => { isBackCooldown = false; }, 1500);
-                    }
-
-                    if (isPinch && !isPinching) {
-                        isPinching = true;
-                        log(`Click at ${Math.round(smoothX)}, ${Math.round(smoothY)}`);
-                        AndroidCursor.triggerClick(smoothX, smoothY);
-                    } else if (!isPinch && isPinching) {
-                        isPinching = false;
+            function handleRock(gesture) {
+                if (gesture === "ROCK (SKELETON)") {
+                    rockFrames++;
+                    if (rockFrames >= ROCK_HOLD_FRAMES && performance.now() > rockCooldownUntil) {
+                        skeletonOn = !skeletonOn;
+                        rockCooldownUntil = performance.now() + ROCK_COOLDOWN_MS;
+                        flash(skeletonOn ? "SKELETON ON" : "SKELETON OFF");
+                        log("Skeleton toggled -> " + skeletonOn);
+                        rockFrames = 0;
                     }
                 } else {
-                    statusDiv.innerText = "NO HAND" + (hasBridge ? "" : " | NO BRIDGE");
-                    lastSwipeX = 0;
+                    rockFrames = 0;
                 }
             }
 
+            // ================= SANDBOX =================
+            function newTarget() {
+                target = {
+                    x: window.innerWidth * (0.2 + 0.6 * Math.random()),
+                    y: window.innerHeight * (0.2 + 0.6 * Math.random()),
+                    r: Math.max(40, Math.min(window.innerWidth, window.innerHeight) * 0.08)
+                };
+                targetPinchUsed = false;
+            }
+            function drawTarget() {
+                if (!target) return;
+                ctx.beginPath();
+                ctx.arc(target.x, target.y, target.r, 0, Math.PI * 2);
+                ctx.fillStyle = 'rgba(0,255,136,0.15)';
+                ctx.fill();
+                ctx.lineWidth = 3;
+                ctx.strokeStyle = '#00FF88';
+                ctx.stroke();
+                ctx.fillStyle = '#00FF88';
+                ctx.font = '14px monospace';
+                ctx.fillText('PINCH HERE', target.x - 42, target.y - target.r - 12);
+            }
+            function drawGhostCursor() {
+                ctx.beginPath();
+                ctx.arc(smoothX, smoothY, 12, 0, Math.PI * 2);
+                ctx.lineWidth = 2;
+                ctx.strokeStyle = '#FFFF00';
+                ctx.stroke();
+            }
+            function goLive() {
+                mode = 'live';
+                video.className = '';
+                flash('AIR CURSOR LIVE');
+                log('LIVE MODE - cursor and clicks active');
+            }
+
+            // ================= MAIN LOOP =================
+            async function onResults(results) {
+                frameCount++;
+                ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+                if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+                    statusDiv.innerText = (mode === 'live' ? 'LIVE | ' : 'SANDBOX | ') +
+                        'NO HAND' + (hasBridge ? '' : ' | NO BRIDGE');
+                    lastSwipeX = 0;
+                    return;
+                }
+                const lm = results.multiHandLandmarks[0];
+                const { gesture, isPinch } = detectPose(lm);
+                handleRock(gesture);
+
+                // Cursor position: map + One Euro filter (normalized screen space)
+                const tip = mapPoint(lm[8].x, lm[8].y);
+                const t = performance.now() / 1000;
+                smoothX = oeX.filter(tip.x / window.innerWidth, t) * window.innerWidth;
+                smoothY = oeY.filter(tip.y / window.innerHeight, t) * window.innerHeight;
+
+                // Skeleton overlay (transform all 21 landmarks through same mapping)
+                if (skeletonOn) {
+                    const skel = lm.map(p => {
+                        const pt = mapPoint(p.x, p.y);
+                        return { x: pt.x / window.innerWidth, y: pt.y / window.innerHeight, z: p.z };
+                    });
+                    drawConnectors(canvas, skel, HAND_CONNECTIONS,
+                        { color: '#00FF88', lineWidth: 3 });
+                    drawLandmarks(canvas, skel,
+                        { color: '#FFFFFF', lineWidth: 1, radius: 4 });
+                }
+
+                statusDiv.innerText = (mode === 'live' ? 'LIVE | ' : 'SANDBOX | ') +
+                    gesture + ' | ' + fps + ' FPS' + (hasBridge ? '' : ' | NO BRIDGE');
+
+                // -------- SANDBOX: no cursor, no clicks, just proof --------
+                if (mode === 'sandbox') {
+                    if (!target) newTarget();
+                    drawTarget();
+                    drawGhostCursor();
+                    const d = Math.hypot(smoothX - target.x, smoothY - target.y);
+                    if (isPinch && d < target.r && !targetPinchUsed) {
+                        targetsHit++;
+                        targetPinchUsed = true;
+                        log(`Target ${targetsHit}/${SANDBOX_TARGETS} hit`);
+                        if (targetsHit >= SANDBOX_TARGETS) {
+                            flash('ALL TARGETS HIT - GOING LIVE');
+                            setTimeout(goLive, 800);
+                        } else {
+                            newTarget();
+                        }
+                    }
+                    if (!isPinch) targetPinchUsed = false;
+                    return; // real cursor and clicks stay blocked in sandbox
+                }
+
+                // -------- LIVE --------
+                if (gesture !== "FIST") {
+                    AndroidCursor.moveCursor(smoothX, smoothY);
+                }
+
+                if (gesture === "FIST") {
+                    if (lastSwipeX === 0) {
+                        lastSwipeX = lm[0].x;
+                    } else {
+                        const diff = lm[0].x - lastSwipeX;
+                        if (diff < -0.15) {
+                            log("Swipe Left");
+                            AndroidCursor.swipeLeft();
+                            lastSwipeX = 0;
+                        } else if (diff > 0.15) {
+                            log("Swipe Right");
+                            AndroidCursor.swipeRight();
+                            lastSwipeX = 0;
+                        }
+                    }
+                } else {
+                    lastSwipeX = 0;
+                }
+
+                if (gesture === "PEACE (BACK)" && !isBackCooldown) {
+                    isBackCooldown = true;
+                    log("Back action (system BACK)");
+                    AndroidCursor.triggerBack();
+                    setTimeout(() => { isBackCooldown = false; }, 1500);
+                }
+
+                if (isPinch && !isPinching) {
+                    isPinching = true;
+                    log(`Click at ${Math.round(smoothX)}, ${Math.round(smoothY)}`);
+                    AndroidCursor.triggerClick(smoothX, smoothY);
+                } else if (!isPinch && isPinching) {
+                    isPinching = false;
+                }
+            }
+
+            // ================= INIT =================
             async function initCamera() {
                 try {
                     log("Requesting Camera");
-                    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: 640, height: 480 } });
+                    const stream = await navigator.mediaDevices.getUserMedia(
+                        { video: { facingMode: 'user', width: 640, height: 480 } });
                     video.srcObject = stream;
                     await video.play();
                     log("Camera Active");
@@ -151,14 +349,25 @@
                     handsInstance.onResults(onResults);
                     log("MediaPipe Ready");
 
-                    cameraInstance = new Camera(video, { onFrame: async () => { if (handsInstance) await handsInstance.send({ image: video }); }, width: 640, height: 480 });
+                    cameraInstance = new Camera(video, {
+                        onFrame: async () => { if (handsInstance) await handsInstance.send({ image: video }); },
+                        width: 640, height: 480
+                    });
                     await cameraInstance.start();
                     log("Camera Loop Started");
-                    statusDiv.innerText = "Ready" + (hasBridge ? "" : " | NO BRIDGE");
+
+                    mode = 'sandbox';
+                    video.className = 'big';
+                    skeletonOn = true;
+                    targetsHit = 0;
+                    flash('SANDBOX: pinch the ' + SANDBOX_TARGETS + ' targets');
+                    statusDiv.innerText = 'SANDBOX | pinch targets to go live';
                 } catch (err) {
                     log(`FATAL: ${err.message}`);
                 }
             }
+            let handsInstance = null;
+            let cameraInstance = null;
             initCamera();
         };
     </script>
