@@ -15,7 +15,7 @@ class AirCursorBridge {
 
     @JavascriptInterface
     fun triggerBack() {
-        AirCursorAccessibilityService.instance?.performBackSwipe()
+        AirCursorAccessibilityService.instance?.performBack()
     }
 
     @JavascriptInterface

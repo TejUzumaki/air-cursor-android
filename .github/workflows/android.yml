@@ -1,4 +1,4 @@
-name: Build SAGE Android APK
+name: Build Air Cursor APK
 
 on:
   workflow_dispatch:
@@ -10,8 +10,6 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      ACTIONS_ALLOW_USE_UNSECURE_NODE_VERSION: 'true'
     permissions:
       contents: write
     steps:
@@ -28,8 +26,7 @@ jobs:
         uses: android-actions/setup-android@v3
 
       - name: Install SDK
-        run: |
-          sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+        run: sdkmanager "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -40,12 +37,13 @@ jobs:
         working-directory: android
         run: gradle assembleDebug --no-daemon
 
-      - name: Upload APK to GitHub Releases
-        uses: softprops/action-gh-release@v1
+      - name: Publish to rolling 'latest' release
+        uses: softprops/action-gh-release@v2
         with:
           files: android/app/build/outputs/apk/debug/app-debug.apk
-          tag_name: v1.1-${{ github.run_number }}
-          name: Air Cursor Build ${{ github.run_number }}
-          generate_release_notes: true
+          tag_name: latest
+          name: Air Cursor - Latest Build
+          body: Newest APK. Download app-debug.apk and install to update.
+          make_latest: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
