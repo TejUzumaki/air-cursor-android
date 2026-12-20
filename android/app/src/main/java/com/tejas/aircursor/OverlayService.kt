@@ -34,7 +34,7 @@ class OverlayService : Service() {
         private const val ACTION_STOP = "com.tejas.aircursor.STOP"
         private const val TAG = "OverlayService"
         // Auto-filled from your hub remote by Step 4. If unreachable, falls back to the bundled copy.
-        private const val REMOTE_URL = "https://TejUzumaki.github.io/air-cursor-android/index.html"
+        private const val REMOTE_URL = "https://air-cursor-android.vercel.app/"
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
